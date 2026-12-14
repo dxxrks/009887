@@ -1,31 +1,1317 @@
-print("[WA] A - codigo iniciado")
-local players = game:GetService("Players")
-local player = players.LocalPlayer
-print("[WA] B - servico Players encontrado")
-if not player then
-    warn("[WA] LocalPlayer indisponivel: use um LocalScript no cliente")
-    return
-end
-local pg = player:WaitForChild("PlayerGui", 10)
-if not pg then
-    warn("[WA] PlayerGui indisponivel")
-    return
-end
-print("[WA] C - PlayerGui encontrado")
-local gui = Instance.new("ScreenGui")
-gui.Name = "WA_SmokeTest"
-gui.ResetOnSpawn = false
-gui.DisplayOrder = 50
-local button = Instance.new("TextButton")
-button.Size = UDim2.new(0.8, 0, 0, 64)
-button.Position = UDim2.new(0.1, 0, 0.35, 0)
-button.Text = "WA: interface carregada - toque aqui"
-button.TextScaled = true
-button.Parent = gui
-gui.Parent = pg
-print("[WA] D - interface criada")
-button.Activated:Connect(function()
-    button.Text = "WA: toque recebido"
-    print("[WA] E - toque recebido")
+-- WessHub PC | Informant UI | standalone visual build
+-- Credits to the original Informant developers @xz, @goof.
+-- Only the requested visual modules and profile storage are included.
+-- External UI library: supplied by the user. Profiles never execute Lua.
+local env = getgenv()
+if type(env.WessHubPCStop) == "function" then pcall(env.WessHubPCStop) end
+env.Config = {Invite="informant.wtf", Version="1.0"}
+env.luaguardvars = {DiscordName="username#0000"}
+local Players=game:GetService("Players")
+local RunService=game:GetService("RunService")
+local ReplicatedStorage=game:GetService("ReplicatedStorage")
+local Workspace=game:GetService("Workspace")
+local HttpService=game:GetService("HttpService")
+local UserInputService=game:GetService("UserInputService")
+local player=Players.LocalPlayer
+assert(player, "WessHub PC requires a client")
+local playerGui=player:WaitForChild("PlayerGui")
+assert(UserInputService.KeyboardEnabled, "WessHub PC requires a keyboard")
+local loaded,library=pcall(function()
+    return loadstring(game:HttpGet("https://raw.githubusercontent.com/drillygzzly/Other/main/1"))()
 end)
-print("[WA] F - teste pronto")
+if not loaded or type(library)~="table" then warn("[WessHub PC] Informant UI unavailable: "..tostring(library)); return end
+library:init()
+local Window=library.NewWindow({title="WessHub - PC",size=UDim2.new(0,525,0,650)})
+local function notify(msg)
+    local ok=pcall(function() library:SendNotification(tostring(msg),5,Color3.fromRGB(210,210,255)) end)
+    if not ok then warn("[WessHub PC] "..tostring(msg)) end
+end
+local old=playerGui:FindFirstChild("WessHubPCOverlay")
+if old then old:Destroy() end
+local screenGui=Instance.new("ScreenGui")
+screenGui.Name="WessHubPCOverlay"; screenGui.IgnoreGuiInset=true; screenGui.ResetOnSpawn=false
+screenGui.DisplayOrder=90; screenGui.ZIndexBehavior=Enum.ZIndexBehavior.Sibling; screenGui.Parent=playerGui
+local overlay=Instance.new("Frame")
+overlay.Name="DoorOverlay"; overlay.Size=UDim2.fromScale(1,1); overlay.BackgroundTransparency=1; overlay.ZIndex=1; overlay.Parent=screenGui
+local State={}
+local FeatureState={PCESP=false,TubeESP=false,DoorESP=false}
+local MapHighlights={}
+local ESPConfig={
+    V3SurvivorOutline=Color3.new(1,1,1),V3BeastOutline=Color3.fromRGB(255,0,0),
+    V3SurvivorFill=Color3.fromRGB(50,255,100),V3BeastFill=Color3.fromRGB(255,65,65),
+    V3SurvivorOutlineTransparency=0,V3BeastOutlineTransparency=0,
+    V3SurvivorFillTransparency=1,V3BeastFillTransparency=1,
+    PCFill=Color3.fromRGB(0,160,255),PCCustomFill=false,PCOutline=Color3.new(0,0,0),PCFillTransparency=0.5,PCOutlineTransparency=0.25,
+    TubeFill=Color3.fromRGB(13,105,172),TubeOutline=Color3.new(0,0,0),TubeFillTransparency=0.5,TubeOutlineTransparency=0.25,
+    DoorFill=Color3.fromRGB(255,190,40),DoorOutline=Color3.new(1,1,1),DoorOpenFill=Color3.fromRGB(50,255,100),DoorOpenOutline=Color3.fromRGB(50,255,100),DoorFillTransparency=1,DoorOutlineTransparency=0.65,
+}
+local function espColor(k) return ESPConfig[k] end
+local function getCurrentMap()
+    local v=ReplicatedStorage:FindFirstChild("CurrentMap")
+    if v and v:IsA("ObjectValue") then return v.Value end
+    return v
+end
+local function getDoorLeafParts(doorModel)
+    -- Mantido como helper por compatibilidade: agora retorna o Model inteiro.
+    -- Assim o Highlight usa o centro e os limites reais da porta, sem depender
+    -- de qual folha/peça foi escolhida em cada variante do mapa.
+    if doorModel and doorModel:IsA("Model") and #doorModel:GetDescendants() > 0 then
+        return {doorModel}
+    end
+    return {}
+end
+
+-- Cache vinculado a uma partida, independente dos estados dos toggles.
+State.ObjectRound = {Map=nil, Revision=0, ReadyAt=math.huge, NativeObjects={}, NativeRevision=-1, NativeConnections={}, DoorMap=nil, DoorRevision=-1, DoorObjects=nil}
+
+local function findMapObjects(kind, mapOverride)
+    local map = mapOverride or getCurrentMap()
+    if not map then return {} end
+    local patterns = {
+        -- PC ESP usa somente o modelo funcional ComputerTable. Os nomes
+        -- genéricos "computer" e "pc" também aparecem em objetos decorativos.
+        Tube = {"freeze", "tube", "pod"},
+        
+    }
+    local found = {}
+    if kind == "Door" then
+        -- Portas podem ser inseridas dentro de subpastas/modelos e recriadas
+        -- durante a partida; procura em toda a hierarquia do mapa.
+        for _, object in ipairs(map:GetDescendants()) do
+            local doorName = string.lower(object.Name)
+            if object:IsA("Model") and (doorName == "singledoor" or doorName == "doubledoor") then
+                local leaves = getDoorLeafParts(object)
+                for _, leaf in ipairs(leaves) do
+                    table.insert(found, leaf)
+                end
+            end
+        end
+        return found
+    end
+    for _, object in ipairs(map:GetDescendants()) do
+        local lower = string.lower(object.Name)
+        local matches = false
+        if kind == "PC" then
+            -- ComputerTable e o nome usado pelos computadores hackeáveis do mapa.
+            -- Exige Model para não destacar peças internas nem PCs decorativos
+            -- encontrados apenas por conterem "computer" ou "pc" no nome.
+            matches = object:IsA("Model") and lower == "computertable"
+        else
+            for _, pattern in ipairs(patterns[kind] or {}) do
+                if string.find(lower, pattern, 1, true) then matches = true break end
+            end
+            matches = matches and (object:IsA("Model") or object:IsA("BasePart"))
+        end
+        if matches then table.insert(found, object) end
+    end
+    return found
+end
+
+local function clearMapHighlights(kind)
+    for object, highlight in pairs(MapHighlights) do
+        if not kind or highlight:GetAttribute("WessHKind") == kind then
+            local connection = State.ObjectRound.NativeConnections[object]
+            if connection then connection:Disconnect(); State.ObjectRound.NativeConnections[object] = nil end
+            if highlight and highlight.Parent then highlight:Destroy() end
+            MapHighlights[object] = nil
+        end
+    end
+end
+
+local function refreshMapESP(kind, enabled)
+    if not enabled then clearMapHighlights(kind) return end
+    local round = State.ObjectRound
+    if (kind == "PC" or kind == "Tube") and (not round.Map or os.clock() < round.ReadyAt) then
+        clearMapHighlights(kind)
+        return
+    end
+
+    local colors = {
+        PC = espColor("PCFill"), Tube = espColor("TubeFill"),
+        Door = espColor("DoorFill"),
+    }
+    local outlines = {
+        PC = espColor("PCOutline"), Tube = espColor("TubeOutline"),
+        Door = espColor("DoorOutline"),
+    }
+    local fillTransparency = {
+        PC = ESPConfig.PCFillTransparency, Tube = ESPConfig.TubeFillTransparency,
+        Door = ESPConfig.DoorFillTransparency,
+    }
+    local outlineTransparency = {
+        PC = ESPConfig.PCOutlineTransparency, Tube = ESPConfig.TubeOutlineTransparency,
+        Door = ESPConfig.DoorOutlineTransparency,
+    }
+    local currentObjects
+    if kind == "PC" or kind == "Tube" then
+        if round.NativeRevision ~= round.Revision then
+            round.NativeRevision = round.Revision
+            round.NativeObjects = {}
+        end
+        if not round.NativeObjects[kind] then
+            local objects = {}
+            for _, obj in ipairs(round.Map:GetDescendants()) do
+                if obj:IsA("Model") and ((kind == "PC" and obj.Name == "ComputerTable" and obj:FindFirstChild("Screen")) or
+                    (kind == "Tube" and obj.Name == "FreezePod")) then
+                    objects[#objects+1] = obj
+                end
+            end
+            round.NativeObjects[kind] = objects
+        end
+        currentObjects = round.NativeObjects[kind]
+    elseif kind == "Door" then
+        -- Cache de objetos por mapa/revisao; o desenho existente nao muda.
+        local doorMap=getCurrentMap()
+        if not doorMap then
+            round.DoorMap=nil; round.DoorObjects=nil
+            clearMapHighlights("Door")
+            return
+        end
+        if round.DoorMap~=doorMap or round.DoorRevision~=round.Revision or not round.DoorObjects then
+            round.DoorMap=doorMap
+            round.DoorRevision=round.Revision
+            round.DoorObjects=findMapObjects(kind,doorMap)
+        end
+        currentObjects=round.DoorObjects
+    else
+        currentObjects = findMapObjects(kind)
+    end
+    local present = {}
+    for _, object in ipairs(currentObjects) do
+        if object.Parent and (kind == "Door" or (round.Map and object:IsDescendantOf(round.Map))) then
+            present[object] = true
+        end
+    end
+
+    -- Remove objetos que saíram do mapa ou deixaram de corresponder ao tipo.
+    for object, visual in pairs(MapHighlights) do
+        if visual and visual:GetAttribute("WessHKind") == kind then
+            if not object or not object.Parent or not present[object] then
+                local connection = round.NativeConnections[object]
+                if connection then connection:Disconnect(); round.NativeConnections[object] = nil end
+                visual:Destroy()
+                MapHighlights[object] = nil
+            end
+        end
+    end
+
+    for object in pairs(present) do
+        if kind == "Door" then
+            local visual = MapHighlights[object]
+            if not visual or not visual.Parent then
+                visual = Instance.new("Folder")
+                visual.Name = "WessHDoorSilhouette"
+                visual:SetAttribute("WessHKind", "Door")
+                visual.Parent = overlay
+                MapHighlights[object] = visual
+            end
+            local groups = {}
+            for _, part in ipairs(object:GetDescendants()) do
+                if part:IsA("BasePart") and part.Name == "DoorBoard" then
+                    groups[part.Parent] = true
+                end
+            end
+            local used = {}
+            for group in pairs(groups) do
+                local record
+                for _, child in ipairs(visual:GetChildren()) do
+                    local ref = child:FindFirstChild("Leaf")
+                    if ref and ref.Value == group then record = child; break end
+                end
+                if not record then
+                    record = Instance.new("Folder")
+                    local ref = Instance.new("ObjectValue")
+                    ref.Name = "Leaf"
+                    ref.Value = group
+                    ref.Parent = record
+                    for i = 1, 8 do
+                        local line = Instance.new("Frame")
+                        line.Name = "Edge" .. i
+                        line.AnchorPoint = Vector2.new(0.5, 0.5)
+                        line.BorderSizePixel = 0
+                        line.ZIndex = 100
+                        line.Visible = false
+                        line.Parent = record
+                    end
+                    local fill = Instance.new("BoxHandleAdornment")
+                    fill.Name = "DoorVolumeFill"
+                    fill.AlwaysOnTop = true
+                    fill.ZIndex = 0
+                    fill.Transparency = 1
+                    fill.Visible = false
+                    fill.Parent = record
+                    record.Parent = visual
+                end
+                used[record] = true
+            end
+            for _, child in ipairs(visual:GetChildren()) do
+                if not used[child] then child:Destroy() end
+            end
+        else
+            local highlight = MapHighlights[object]
+            if not highlight or not highlight.Parent or not highlight:IsA("Highlight") then
+                if highlight then highlight:Destroy() end
+                highlight = Instance.new("Highlight")
+                highlight.Name = "WessH" .. kind .. "Highlight"
+                highlight.Adornee = object
+                highlight:SetAttribute("WessHKind", kind)
+                highlight.Parent = Workspace
+                MapHighlights[object] = highlight
+            end
+            if highlight.Adornee~=object then highlight.Adornee=object end
+            local screen = kind == "PC" and object:FindFirstChild("Screen")
+            if screen and screen:IsA("BasePart") and not ESPConfig.PCCustomFill then
+                local screenColor=screen.BrickColor.Color
+                if highlight.FillColor~=screenColor then highlight.FillColor=screenColor end
+                if not round.NativeConnections[object] then
+                    round.NativeConnections[object] = screen:GetPropertyChangedSignal("BrickColor"):Connect(function()
+                        local h = MapHighlights[object]
+                        if h and h.Parent and screen.Parent and not ESPConfig.PCCustomFill then
+                            local color=screen.BrickColor.Color
+                            if h.FillColor~=color then h.FillColor=color end
+                        end
+                    end)
+                end
+            else
+                local connection = round.NativeConnections[object]
+                if connection then connection:Disconnect(); round.NativeConnections[object]=nil end
+                if highlight.FillColor~=colors[kind] then highlight.FillColor=colors[kind] end
+            end
+            local outline=outlines[kind] or Color3.new(1,1,1)
+            local fillAlpha,outlineAlpha=fillTransparency[kind] or 0.55,outlineTransparency[kind] or 0
+            if highlight.OutlineColor~=outline then highlight.OutlineColor=outline end
+            if highlight.FillTransparency~=fillAlpha then highlight.FillTransparency=fillAlpha end
+            if highlight.OutlineTransparency~=outlineAlpha then highlight.OutlineTransparency=outlineAlpha end
+            if highlight.DepthMode~=Enum.HighlightDepthMode.AlwaysOnTop then highlight.DepthMode=Enum.HighlightDepthMode.AlwaysOnTop end
+            if kind == "Door" then
+                local trigger = object:FindFirstChild("DoorTrigger")
+                local sign = trigger and trigger:FindFirstChild("ActionSign")
+                if sign and sign:IsA("ValueBase") and sign.Value == 11 then
+                    highlight.FillColor = ESPConfig.DoorOpenFill
+                    highlight.OutlineColor = ESPConfig.DoorOpenOutline
+                end
+            end
+        end
+    end
+end
+
+task.spawn(function()
+    local round = State.ObjectRound
+    local lastMap, lastNativeRevision, lastPCFlag, lastTubeFlag
+    local activeValue, mapValue, activeConnection, mapConnection
+    local doorWatchMap, doorAdded, doorRemoved
+    local nativeWatchMap,nativeAdded,nativeRemoved
+    local function disconnectNativeWatch()
+        if nativeAdded then nativeAdded:Disconnect(); nativeAdded=nil end
+        if nativeRemoved then nativeRemoved:Disconnect(); nativeRemoved=nil end
+        nativeWatchMap=nil
+    end
+    local function invalidateNative(obj)
+        if obj.Name=="ComputerTable" or obj.Name=="FreezePod" or (obj.Name=="Screen" and obj.Parent and obj.Parent.Name=="ComputerTable") then
+            round.NativeObjects={}; lastNativeRevision=nil
+        end
+    end
+    local function disconnectDoorWatch()
+        if doorAdded then doorAdded:Disconnect(); doorAdded=nil end
+        if doorRemoved then doorRemoved:Disconnect(); doorRemoved=nil end
+        doorWatchMap=nil
+    end
+    local function invalidateDoors(obj)
+        if not FeatureState.DoorESP then return end
+        local name=string.lower(obj.Name)
+        if (obj:IsA("Model") and (name=="singledoor" or name=="doubledoor")) or
+            (obj:IsA("BasePart") and obj.Name=="DoorBoard") then
+            round.DoorObjects=nil
+        end
+    end
+    local function syncRound()
+        local active = ReplicatedStorage:FindFirstChild("IsGameActive")
+        local map = getCurrentMap()
+        local roundMap = active and active:IsA("BoolValue") and active.Value and map and map.Parent and map or nil
+        if round.Map ~= roundMap then
+            round.Map = roundMap
+            round.Revision = round.Revision + 1
+            round.ReadyAt = roundMap and (os.clock() + 0.35) or math.huge
+            round.NativeObjects = {}
+            
+            clearMapHighlights("PC")
+            clearMapHighlights("Tube")
+        end
+    end
+    local function disconnect()
+        if activeConnection then activeConnection:Disconnect(); activeConnection=nil end
+        if mapConnection then mapConnection:Disconnect(); mapConnection=nil end
+    end
+    screenGui.Destroying:Connect(function()
+        disconnect()
+        disconnectDoorWatch()
+        disconnectNativeWatch()
+        round.Map=nil; round.Revision = round.Revision + 1
+        round.DoorMap=nil; round.DoorObjects=nil
+        clearMapHighlights()
+    end)
+    while screenGui.Parent do
+        -- Reata os sinais caso os ValueObjects sejam recriados entre partidas.
+        local active = ReplicatedStorage:FindFirstChild("IsGameActive")
+        local current = ReplicatedStorage:FindFirstChild("CurrentMap")
+        if activeValue ~= active or mapValue ~= current then
+            disconnect()
+            activeValue, mapValue = active, current
+            if active and active:IsA("BoolValue") then activeConnection=active:GetPropertyChangedSignal("Value"):Connect(syncRound) end
+            if current and current:IsA("ObjectValue") then mapConnection=current:GetPropertyChangedSignal("Value"):Connect(syncRound) end
+        end
+        syncRound()
+        local desiredNative=(FeatureState.PCESP or FeatureState.TubeESP) and round.Map or nil
+        if nativeWatchMap~=desiredNative then
+            disconnectNativeWatch()
+            if desiredNative then
+                nativeWatchMap=desiredNative
+                nativeAdded=desiredNative.DescendantAdded:Connect(invalidateNative)
+                nativeRemoved=desiredNative.DescendantRemoving:Connect(invalidateNative)
+            end
+        end
+        local map = getCurrentMap()
+        if map ~= lastMap then
+            clearMapHighlights("Door")
+            round.DoorMap=nil; round.DoorObjects=nil
+            lastMap = map
+        end
+        -- Descobre portas uma vez por mapa/revisao, como os objetos nativos.
+        -- Alteracoes estruturais invalidam a lista; o contorno continua dinamico.
+        local wantedDoorMap=FeatureState.DoorESP and map or nil
+        if doorWatchMap~=wantedDoorMap then
+            disconnectDoorWatch()
+            round.DoorObjects=nil
+            if wantedDoorMap then
+                doorWatchMap=wantedDoorMap
+                doorAdded=doorWatchMap.DescendantAdded:Connect(invalidateDoors)
+                doorRemoved=doorWatchMap.DescendantRemoving:Connect(invalidateDoors)
+            end
+        end
+        if FeatureState.DoorESP and map and
+            (not round.DoorObjects or round.DoorMap~=map or round.DoorRevision~=round.Revision) then
+            refreshMapESP("Door", true)
+        end
+        if not round.Map or os.clock() >= round.ReadyAt then
+            if lastNativeRevision ~= round.Revision or lastPCFlag ~= FeatureState.PCESP or lastTubeFlag ~= FeatureState.TubeESP then
+                lastNativeRevision, lastPCFlag, lastTubeFlag = round.Revision, FeatureState.PCESP, FeatureState.TubeESP
+                refreshMapESP("PC", FeatureState.PCESP)
+                refreshMapESP("Tube", FeatureState.TubeESP)
+            end
+        end
+        task.wait(0.35)
+    end
+    disconnect()
+    disconnectDoorWatch()
+    disconnectNativeWatch()
+end)
+do
+    local cache=setmetatable({}, {__mode="k"})
+    local pts,hull={},{}
+    local function cross(a,b,c)
+        return (b.X-a.X)*(c.Y-a.Y)-(b.Y-a.Y)*(c.X-a.X)
+    end
+    local function sortPoint(a,b) return a.X<b.X or (a.X==b.X and a.Y<b.Y) end
+    local function geometry(record,group)
+        local c=cache[record]
+        local revision=State.ObjectRound.DoorObjects
+        if not c or c.group~=group or c.revision~=revision then
+            c={group=group,revision=revision,boards={},edges={},corners={}}
+            for _,board in ipairs(group:GetChildren()) do
+                if board:IsA("BasePart") and board.Name=="DoorBoard" then
+                    c.boards[#c.boards+1]={part=board}
+                end
+            end
+            for i=1,8 do c.edges[i]=record:FindFirstChild("Edge"..i) end
+            c.fill=record:FindFirstChild("DoorVolumeFill")
+            cache[record]=c
+        end
+        local first=c.boards[1]
+        local anchor=first and first.part
+        if not anchor or anchor.Parent~=group then return c end
+        local cf=anchor.CFrame
+        local dirty=not c.lo
+        for _,entry in ipairs(c.boards) do
+            local board=entry.part
+            if board.Parent~=group then
+                cache[record]=nil
+                return c
+            end
+            local size=board.Size
+            local rel=board==anchor and CFrame.new() or cf:ToObjectSpace(board.CFrame)
+            local old=entry.rel
+            if not old or entry.size~=size or
+                (old.Position-rel.Position).Magnitude>0.0001 or
+                (old.RightVector-rel.RightVector).Magnitude>0.0001 or
+                (old.UpVector-rel.UpVector).Magnitude>0.0001 then
+                dirty=true
+            end
+            entry.currentRel=rel
+            entry.currentSize=size
+        end
+        if dirty then
+            local lo,hi
+            for _,entry in ipairs(c.boards) do
+                entry.rel,entry.size=entry.currentRel,entry.currentSize
+                local half=entry.size*0.5
+                for x=-1,1,2 do for y=-1,1,2 do for z=-1,1,2 do
+                    local p=entry.rel:PointToWorldSpace(Vector3.new(x*half.X,y*half.Y,z*half.Z))
+                    lo=lo and Vector3.new(math.min(lo.X,p.X),math.min(lo.Y,p.Y),math.min(lo.Z,p.Z)) or p
+                    hi=hi and Vector3.new(math.max(hi.X,p.X),math.max(hi.Y,p.Y),math.max(hi.Z,p.Z)) or p
+                end end end
+            end
+            c.lo,c.hi=lo,hi
+            c.center=CFrame.new((lo+hi)*0.5)
+            c.size=hi-lo
+            table.clear(c.corners)
+            for _,x in ipairs({lo.X,hi.X}) do for _,y in ipairs({lo.Y,hi.Y}) do for _,z in ipairs({lo.Z,hi.Z}) do
+                c.corners[#c.corners+1]=Vector3.new(x,y,z)
+            end end end
+        end
+        return c,anchor,cf,dirty
+    end
+    local interval,elapsed=1/120,1/120
+    local doorRender
+    local function renderDoor(dt)
+        if not FeatureState.DoorESP then elapsed=interval; return end
+        elapsed=elapsed+dt
+        if elapsed+1e-6<interval then return end
+        elapsed=math.max(0,elapsed-math.floor((elapsed+1e-6)/interval)*interval)
+        local camera=Workspace.CurrentCamera
+        if not camera then return end
+        local cameraCF,viewport,fov=camera.CFrame,camera.ViewportSize,camera.FieldOfView
+        for object,visual in pairs(MapHighlights) do
+            if visual:GetAttribute("WessHKind")=="Door" then
+                local trigger=object:FindFirstChild("DoorTrigger")
+                local sign=trigger and trigger:FindFirstChild("ActionSign")
+                local opened=sign and sign:IsA("ValueBase") and sign.Value==11
+                local outline=opened and ESPConfig.DoorOpenOutline or ESPConfig.DoorOutline
+                local fillColor=opened and ESPConfig.DoorOpenFill or ESPConfig.DoorFill
+                local alpha,fillAlpha=ESPConfig.DoorOutlineTransparency,ESPConfig.DoorFillTransparency
+                for _,record in ipairs(visual:GetChildren()) do
+                    local ref=record:FindFirstChild("Leaf")
+                    local group=ref and ref.Value
+                    if group then
+                        local c,anchor,cf,dirty=geometry(record,group)
+                        if dirty or c.lastCamera~=camera or c.lastCameraCF~=cameraCF or c.lastViewport~=viewport or c.lastFov~=fov or c.lastCF~=cf or c.lastOutline~=outline or c.lastFillColor~=fillColor or c.lastAlpha~=alpha or c.lastFillAlpha~=fillAlpha then
+                            c.lastCamera,c.lastCameraCF,c.lastViewport,c.lastFov=camera,cameraCF,viewport,fov
+                            c.lastCF,c.lastOutline,c.lastFillColor,c.lastAlpha,c.lastFillAlpha=cf,outline,fillColor,alpha,fillAlpha
+                            table.clear(pts); table.clear(hull)
+                            if cf and (alpha<1 or fillAlpha<1) then
+                                for _,corner in ipairs(c.corners) do
+                                    local p=camera:WorldToViewportPoint(cf:PointToWorldSpace(corner))
+                                    if p.Z>0.05 then pts[#pts+1]=Vector2.new(p.X,p.Y) end
+                                end
+                            end
+                            if #pts==8 then
+                                table.sort(pts,sortPoint)
+                                for _,p in ipairs(pts) do
+                                    while #hull>=2 and cross(hull[#hull-1],hull[#hull],p)<=0 do hull[#hull]=nil end
+                                    hull[#hull+1]=p
+                                end
+                                local lower=#hull
+                                for i=#pts-1,1,-1 do
+                                    local p=pts[i]
+                                    while #hull>lower and cross(hull[#hull-1],hull[#hull],p)<=0 do hull[#hull]=nil end
+                                    hull[#hull+1]=p
+                                end
+                                hull[#hull]=nil
+                            end
+                            local fill=c.fill
+                            if fill then
+                                local show=anchor~=nil and #hull>=3 and fillAlpha<1
+                                if show then
+                                    if fill.Adornee~=anchor then fill.Adornee=anchor end
+                                    if fill.CFrame~=c.center then fill.CFrame=c.center end
+                                    if fill.Size~=c.size then fill.Size=c.size end
+                                    if fill.Color3~=fillColor then fill.Color3=fillColor end
+                                    if fill.Transparency~=fillAlpha then fill.Transparency=fillAlpha end
+                                end
+                                if fill.Visible~=show then fill.Visible=show end
+                            end
+                            for i=1,8 do
+                                local line=c.edges[i]
+                                if line then
+                                    if alpha<1 and #hull>=3 and i<=#hull then
+                                        local a,b=hull[i],hull[i%#hull+1]
+                                        local d=b-a
+                                        local pos=UDim2.fromOffset((a.X+b.X)*0.5,(a.Y+b.Y)*0.5)
+                                        local size=UDim2.fromOffset(math.max(1,d.Magnitude)+0.8,1.5)
+                                        local rot=math.deg(math.atan2(d.Y,d.X))
+                                        if line.Position~=pos then line.Position=pos end
+                                        if line.Size~=size then line.Size=size end
+                                        if line.Rotation~=rot then line.Rotation=rot end
+                                        if line.BackgroundColor3~=outline then line.BackgroundColor3=outline end
+                                        if line.BackgroundTransparency~=alpha then line.BackgroundTransparency=alpha end
+                                        if not line.Visible then line.Visible=true end
+                                    elseif line.Visible then line.Visible=false end
+                                end
+                            end
+                        end
+                    else
+                        local c=cache[record]
+                        if c then
+                            for _,line in pairs(c.edges) do if line.Visible then line.Visible=false end end
+                            if c.fill and c.fill.Visible then c.fill.Visible=false end
+                        end
+                        cache[record]=nil
+                    end
+                end
+            end
+        end
+    end
+    function State.SetDoorRenderer(enabled)
+        if enabled and not doorRender then
+            elapsed=interval
+            doorRender=RunService.RenderStepped:Connect(renderDoor)
+        elseif not enabled and doorRender then
+            doorRender:Disconnect(); doorRender=nil; table.clear(cache)
+        end
+    end
+    screenGui.Destroying:Connect(function() State.SetDoorRenderer(false) end)
+end
+do
+    local layer, connection
+    local pool = {}
+    local used = 0
+    local function cross(a,b) return a.X*b.Y-a.Y*b.X end
+    local function sortPoint(a,b) return a.X<b.X or (a.X==b.X and a.Y<b.Y) end
+    local function hull(points,h)
+        table.sort(points,sortPoint)
+        table.clear(h)
+        for _,p in ipairs(points) do
+            while #h>=2 and cross(h[#h]-h[#h-1],p-h[#h])<=0 do table.remove(h) end
+            h[#h+1]=p
+        end
+        local lower=#h
+        for i=#points-1,1,-1 do
+            local p=points[i]
+            while #h>lower and cross(h[#h]-h[#h-1],p-h[#h])<=0 do table.remove(h) end
+            h[#h+1]=p
+        end
+        table.remove(h)
+        return h
+    end
+    local partCache=setmetatable({}, {__mode="k"})
+    local function polygon(part,camera)
+        local c=partCache[part]
+        if not c then c={points={},hull={},corners={}}; partCache[part]=c end
+        local size,cf=part.Size,part.CFrame
+        if c.size~=size then
+            c.size=size
+            table.clear(c.corners)
+            local half=size*0.5
+            for x=-1,1,2 do for y=-1,1,2 do for z=-1,1,2 do
+                c.corners[#c.corners+1]=Vector3.new(x*half.X,y*half.Y,z*half.Z)
+            end end end
+        end
+        local points=c.points
+        local minX,minY,maxX,maxY=math.huge,math.huge,-math.huge,-math.huge
+        for i,corner in ipairs(c.corners) do
+            local p=camera:WorldToViewportPoint(cf:PointToWorldSpace(corner))
+            if p.Z<=0.05 then return nil end
+            points[i]=Vector2.new(p.X,p.Y)
+            minX,minY=math.min(minX,p.X),math.min(minY,p.Y)
+            maxX,maxY=math.max(maxX,p.X),math.max(maxY,p.Y)
+        end
+        local h=hull(points,c.hull)
+        h.minX,h.minY,h.maxX,h.maxY=minX,minY,maxX,maxY
+        return h
+    end
+    -- Clip a segment against the interior of a convex polygon.
+    local function covered(a,b,poly)
+        local lo,hi=0,1
+        for i,p in ipairs(poly) do
+            local e=poly[i%#poly+1]-p
+            local c=cross(e,a-p)-0.0001
+            local d=cross(e,b-a)
+            if math.abs(d)<1e-8 then
+                if c<0 then return nil end
+            elseif d>0 then lo=math.max(lo,-c/d)
+            else hi=math.min(hi,-c/d) end
+            if lo>=hi then return nil end
+        end
+        return lo,hi
+    end
+    local function line(a,b,color,alpha,objectLine)
+        local d=b-a
+        local length=d.Magnitude
+        if length<0.3 then return end
+        used=used+1
+        local f=pool[used]
+        if not f then
+            f=Instance.new("Frame")
+            f.AnchorPoint=Vector2.new(0.5,0.5)
+            f.BorderSizePixel=0
+            f.ZIndex=3
+            f.Parent=layer
+            pool[used]=f
+        end
+        local m=(a+b)*0.5
+        local pos=UDim2.fromOffset(m.X,m.Y)
+        local size=UDim2.fromOffset(length+(objectLine and 0.8 or 0),1.7)
+        local rot=math.deg(math.atan2(d.Y,d.X))
+        if f.Position~=pos then f.Position=pos end
+        if f.Size~=size then f.Size=size end
+        if f.Rotation~=rot then f.Rotation=rot end
+        if f.BackgroundColor3~=color then f.BackgroundColor3=color end
+        if f.BackgroundTransparency~=alpha then f.BackgroundTransparency=alpha end
+        if not f.Visible then f.Visible=true end
+    end
+    -- Scratch buffers reused for every edge: same clipping algorithm, no
+    -- per-edge interval tables or garbage-collection spikes.
+    local intervalsA, intervalsB = {}, {}
+    local function drawPolys(polys,color,alpha,objectLine)
+        local count=#polys
+        if alpha>=1 or count==0 then return end
+        if count==1 then
+            local poly=polys[1]
+            for j,a in ipairs(poly) do line(a,poly[j%#poly+1],color,alpha,objectLine) end
+            return
+        end
+        for i,poly in ipairs(polys) do
+            for j,a in ipairs(poly) do
+                local b=poly[j%#poly+1]
+                local minX,maxX=math.min(a.X,b.X),math.max(a.X,b.X)
+                local minY,maxY=math.min(a.Y,b.Y),math.max(a.Y,b.Y)
+                local intervals, scratch=intervalsA,intervalsB
+                local n=2
+                intervals[1],intervals[2]=0,1
+                for k,other in ipairs(polys) do
+                    if k~=i and maxX>=other.minX and minX<=other.maxX and maxY>=other.minY and minY<=other.maxY then
+                        local lo,hi=covered(a,b,other)
+                        if lo then
+                            local m=0
+                            for r=1,n,2 do
+                                local first,last=intervals[r],intervals[r+1]
+                                if hi<=first or lo>=last then
+                                    scratch[m+1],scratch[m+2]=first,last; m=m+2
+                                else
+                                    if lo>first then scratch[m+1],scratch[m+2]=first,lo; m=m+2 end
+                                    if hi<last then scratch[m+1],scratch[m+2]=hi,last; m=m+2 end
+                                end
+                            end
+                            intervals,scratch=scratch,intervals
+                            n=m
+                            if n==0 then break end
+                        end
+                    end
+                end
+                for r=1,n,2 do line(a:Lerp(b,intervals[r]),a:Lerp(b,intervals[r+1]),color,alpha,objectLine) end
+            end
+        end
+    end
+    local playerEnabled = false
+    -- Optional native fill: follows model animation without modifying the 120 Hz outline.
+    local fills={}
+    local function clearFills()
+        for char,h in pairs(fills) do h:Destroy(); fills[char]=nil end
+    end
+    local function updateFills()
+        if not playerEnabled or (ESPConfig.V3SurvivorFillTransparency>=1 and ESPConfig.V3BeastFillTransparency>=1) then
+            if next(fills) then clearFills() end
+            return
+        end
+        for char,h in pairs(fills) do
+            local plr=Players:GetPlayerFromCharacter(char)
+            if not char.Parent or not plr or plr.Character~=char then h:Destroy(); fills[char]=nil end
+        end
+        for _,plr in ipairs(Players:GetPlayers()) do
+            local char=plr.Character
+            if plr~=player and char and char.Parent then
+                local role=char:FindFirstChild("BeastPowers") and "Beast" or "Survivor"
+                local color=ESPConfig["V3"..role.."Fill"]
+                local alpha=ESPConfig["V3"..role.."FillTransparency"]
+                local h=fills[char]
+                if alpha<1 then
+                    if not h or not h.Parent then
+                        h=Instance.new("Highlight")
+                        h.Name="WessHV3Fill"
+                        h.Adornee=char
+                        h.OutlineTransparency=1
+                        h.FillColor=color
+                        h.FillTransparency=alpha
+                        h.DepthMode=Enum.HighlightDepthMode.AlwaysOnTop
+                        h.Parent=Workspace
+                        fills[char]=h
+                    else
+                        if h.FillColor~=color then h.FillColor=color end
+                        if h.FillTransparency~=alpha then h.FillTransparency=alpha end
+                    end
+                elseif h then h:Destroy(); fills[char]=nil end
+            end
+        end
+    end
+    local polys={}
+    local function render()
+        used=0
+        local camera=Workspace.CurrentCamera
+        if camera and playerEnabled then
+            for _,plr in ipairs(Players:GetPlayers()) do
+                local char=plr.Character
+                if plr~=player and char and char.Parent then
+                    local role=char:FindFirstChild("BeastPowers") and "Beast" or "Survivor"
+                    local color=ESPConfig["V3"..role.."Outline"]
+                    local alpha=ESPConfig["V3"..role.."OutlineTransparency"]
+                    if alpha<1 then
+                        table.clear(polys)
+                        for _,part in ipairs(char:GetChildren()) do
+                            if part:IsA("BasePart") and part.Name~="HumanoidRootPart" and part.Transparency<1 then
+                                local poly=polygon(part,camera)
+                                if poly and #poly>=3 then polys[#polys+1]=poly end
+                            end
+                        end
+                        drawPolys(polys,color,alpha)
+                    end
+                end
+            end
+        end
+        for i=used+1,#pool do
+            local frame=pool[i]
+            if frame.Visible then frame.Visible=false end
+        end
+    end
+    local function stop()
+        if connection then connection:Disconnect(); connection=nil end
+        clearFills()
+        if layer then layer:Destroy(); layer=nil end
+        table.clear(pool)
+    end
+    screenGui.Destroying:Connect(stop)
+
+    local function ensureRenderer()
+        if connection then return end
+        layer=Instance.new("Frame")
+        layer.Name="PlayerESPV3"
+        layer.Size=UDim2.fromScale(1,1)
+        layer.BackgroundTransparency=1
+        layer.ClipsDescendants=true
+        layer.ZIndex=5
+        layer.Parent=screenGui
+        local interval = 1/120
+        local elapsed = interval
+        connection=RunService.RenderStepped:Connect(function(dt)
+            elapsed = elapsed + dt
+            if elapsed + 1e-6 < interval then return end
+            elapsed = math.max(0, elapsed - math.floor((elapsed + 1e-6)/interval)*interval)
+            local ok,err=pcall(render)
+            if not ok then stop(); warn("[WessH V3] "..tostring(err)) end
+        end)
+    end
+    local fillConnection
+    function State.SetV3(enabled)
+        playerEnabled=enabled==true
+        if playerEnabled then
+            ensureRenderer(); updateFills()
+            if not fillConnection then
+                local elapsed=0
+                fillConnection=RunService.Heartbeat:Connect(function(dt)
+                    elapsed=elapsed+dt
+                    if elapsed>=0.05 then elapsed=0; updateFills() end
+                end)
+            end
+        else
+            if fillConnection then fillConnection:Disconnect(); fillConnection=nil end
+            stop()
+        end
+    end
+    screenGui.Destroying:Connect(function() State.SetV3(false) end)
+end
+local TimerSettings={Getup=false,SmoothGetup=true,UpdateRate=0.01}
+local ProgressStyle={getup={AboveSize=15,ScreenSize=14,AboveNormal=Color3.fromRGB(255,0,0),AboveHit=Color3.fromRGB(34,255,0),ScreenNormal=Color3.fromRGB(255,0,0),ScreenHit=Color3.fromRGB(34,255,0)}}
+local GetupTimerSettings={WhenToHit=0.3,SmoothMode=true,UpdateRate=0.01}
+local GetupBillboards,GetupConnections,GetupScreenRows={},{},{}
+local GetupScreenGui
+local c=28
+local function removeBillboard(registry, plr)
+    local gui=registry[plr]
+    if gui and gui.Parent then gui:Destroy() end
+    registry[plr]=nil
+end
+local function makePlayerTimerBillboard(plr, name, offset, height)
+    local char=plr.Character
+    local head=char and char:FindFirstChild("Head")
+    if not head then return nil end
+    local gui=Instance.new("BillboardGui")
+    gui.Name=name; gui.Adornee=head; gui.AlwaysOnTop=true; gui.LightInfluence=0
+    gui.Size=UDim2.fromOffset(130,height or 24); gui.StudsOffset=Vector3.new(0,offset or 3,0); gui.Parent=playerGui
+    local label=Instance.new("TextLabel")
+    label.Name="Label"; label.Size=UDim2.fromScale(1,1); label.BackgroundTransparency=1
+    label.Font=Enum.Font.GothamBold; label.TextSize=15; label.TextColor3=Color3.new(1,1,1)
+    label.TextStrokeTransparency=0; label.TextStrokeColor3=Color3.new(0,0,0); label.Parent=gui
+    return gui,label
+end
+local function ensureGetupScreen()
+    if GetupScreenGui and GetupScreenGui.Parent then return end
+    GetupScreenGui=Instance.new("ScreenGui")
+    GetupScreenGui.Name="XelahotGetupScreen"
+    GetupScreenGui.ResetOnSpawn=false; GetupScreenGui.IgnoreGuiInset=true; GetupScreenGui.DisplayOrder=91; GetupScreenGui.Parent=playerGui
+end
+local function setGetupScreenRow(plr, secondsLeft, color)
+    ensureGetupScreen()
+    local row=GetupScreenRows[plr]
+    if not row or not row.Parent then
+        row=Instance.new("TextLabel")
+        row.Name="Getup_"..plr.UserId
+        row.Size=UDim2.fromOffset(270,24)
+        row.BackgroundTransparency=1
+        row.Font=Enum.Font.GothamBold
+        row.TextSize=14
+        row.TextXAlignment=Enum.TextXAlignment.Left
+        row.TextStrokeTransparency=0
+        row.TextStrokeColor3=Color3.new(0,0,0)
+        row.Parent=GetupScreenGui
+        GetupScreenRows[plr]=row
+    end
+    row.Text=string.format("%s — %.3fs",plr.DisplayName or plr.Name,secondsLeft)
+    row.TextSize=ProgressStyle.getup.ScreenSize
+    row.Size=UDim2.fromOffset(math.max(270,row.TextSize*20),math.max(24,row.TextSize+8))
+    row.TextColor3=color
+end
+local function removeGetupScreenRow(plr)
+    local row=GetupScreenRows[plr]
+    if row then row:Destroy(); GetupScreenRows[plr]=nil end
+end
+local function updateGetupScreenRows()
+    local ordered={}
+    for plr,row in pairs(GetupScreenRows) do
+        if row and row.Parent then table.insert(ordered,{player=plr,row=row}) end
+    end
+    if #ordered==0 then
+        if GetupScreenGui then GetupScreenGui:Destroy(); GetupScreenGui=nil end
+        return
+    end
+    ensureGetupScreen()
+    table.sort(ordered,function(a,b) return a.player.Name<b.player.Name end)
+    for i,item in ipairs(ordered) do
+        item.row.AnchorPoint=Vector2.new(1,1)
+        item.row.TextXAlignment=Enum.TextXAlignment.Right
+        item.row.Position=UDim2.new(1,-18,1,-(18+((i-1)*math.max(27,ProgressStyle.getup.ScreenSize+11))))
+    end
+end
+local function updateGetupTimers()
+    local now=os.clock()
+    for _,plr in ipairs(Players:GetPlayers()) do
+        local stats=plr:FindFirstChild("TempPlayerStatsModule")
+        local ragdoll=stats and stats:FindFirstChild("Ragdoll")
+        local actionProgress=stats and stats:FindFirstChild("ActionProgress")
+        local char=plr.Character
+        local head=char and char:FindFirstChild("Head")
+        if TimerSettings.Getup and ragdoll and ragdoll.Value and actionProgress and head then
+            local realValue=math.clamp(tonumber(actionProgress.Value) or 0,0,1)
+            local track=GetupConnections[plr]
+            if not track or track.head~=head then
+                track={head=head,lastRealValue=realValue,lastRealTime=now}
+                GetupConnections[plr]=track
+            end
+            if realValue~=track.lastRealValue then track.lastRealValue=realValue; track.lastRealTime=now end
+            local displayValue=realValue
+            if TimerSettings.SmoothGetup then displayValue=math.min(1,realValue+(now-track.lastRealTime)/c) end
+            local secondsLeft=(1-displayValue)*c
+            if secondsLeft>0 then
+                local gui=GetupBillboards[plr]
+                if gui and (not gui.Parent or gui.Adornee~=head) then removeBillboard(GetupBillboards,plr); gui=nil end
+                if not gui then gui=makePlayerTimerBillboard(plr,"WessHubPCGetupTimer",4.5,24); GetupBillboards[plr]=gui end
+                local label=gui and gui:FindFirstChild("Label")
+                local hit=secondsLeft<=GetupTimerSettings.WhenToHit
+                if label then
+                    local text=string.format("%.3fs",secondsLeft)
+                    if label.Text~=text then label.Text=text end
+                    label.TextSize=ProgressStyle.getup.AboveSize
+                    gui.Size=UDim2.fromOffset(130,math.max(24,label.TextSize+6))
+                    label.TextColor3=hit and ProgressStyle.getup.AboveHit or ProgressStyle.getup.AboveNormal
+                end
+                setGetupScreenRow(plr,secondsLeft,hit and ProgressStyle.getup.ScreenHit or ProgressStyle.getup.ScreenNormal)
+            else
+                -- Keep the last replicated sample until ragdoll ends. Avoid recreating an expired timer.
+                removeBillboard(GetupBillboards,plr); removeGetupScreenRow(plr)
+            end
+        else
+            removeBillboard(GetupBillboards,plr); removeGetupScreenRow(plr); GetupConnections[plr]=nil
+        end
+    end
+    updateGetupScreenRows()
+end
+
+local getupConnection
+local function clearGetup()
+    for p in pairs(GetupBillboards) do removeBillboard(GetupBillboards,p) end
+    for p in pairs(GetupScreenRows) do removeGetupScreenRow(p) end
+    if GetupScreenGui then GetupScreenGui:Destroy(); GetupScreenGui=nil end
+    table.clear(GetupConnections)
+end
+local function setGetup(v)
+    TimerSettings.Getup=v==true
+    if TimerSettings.Getup and not getupConnection then
+        local elapsed=0
+        getupConnection=RunService.Heartbeat:Connect(function(dt)
+            elapsed=elapsed+dt
+            if elapsed>=TimerSettings.UpdateRate then elapsed=0; updateGetupTimers() end
+        end)
+    elseif not TimerSettings.Getup then
+        if getupConnection then getupConnection:Disconnect(); getupConnection=nil end
+        clearGetup()
+    end
+end
+local removing=Players.PlayerRemoving:Connect(function(p)
+    removeBillboard(GetupBillboards,p); removeGetupScreenRow(p); GetupConnections[p]=nil
+end)
+screenGui.Destroying:Connect(function() setGetup(false); removing:Disconnect() end)
+
+-- One schema for the actual feature state, GUI and JSON profiles.
+-- The keys intentionally match WessHub v3 exports, so its matching settings can be imported.
+local definitions,values,controls,groups={},{},{},{}
+local syncing,building,closed=false,true,false
+local function define(group,key,title,kind,default,apply,min,max,step)
+    local d={group=group,key=key,title=title,kind=kind,default=default,apply=apply,min=min,max=max,step=step}
+    definitions[key]=d; values[key]=default
+    groups[group]=groups[group] or {}; table.insert(groups[group],d)
+    return d
+end
+local function toggle(group,key,title,default,apply) return define(group,key,title,"toggle",default,apply) end
+local function color(group,key,title,default,apply) return define(group,key,title,"color",default,apply) end
+local function slider(group,key,title,default,min,max,step,apply) return define(group,key,title,"slider",default,apply,min,max,step) end
+local mapDirty={}
+local function dirtyMap(kind) mapDirty[kind]=true end
+local function flushMap()
+    for kind in pairs(mapDirty) do
+        mapDirty[kind]=nil
+        refreshMapESP(kind,FeatureState[kind.."ESP"])
+    end
+end
+local function mapToggle(kind,v)
+    FeatureState[kind.."ESP"]=v
+    if kind=="Door" then State.SetDoorRenderer(v) end
+    dirtyMap(kind)
+end
+local function configColor(group,prefix,title,field,kind)
+    color(group,prefix..title,title,ESPConfig[field],function(v) ESPConfig[field]=v; if kind then dirtyMap(kind) end end)
+end
+local function configAlpha(group,prefix,title,field,kind)
+    slider(group,prefix..title,title,ESPConfig[field]*100,0,100,1,function(v) ESPConfig[field]=v/100; if kind then dirtyMap(kind) end end)
+end
+toggle("Main","10:Player ESP V3","Player ESP V3",false,State.SetV3)
+toggle("Main","10:Computer ESP","PC ESP",false,function(v) mapToggle("PC",v) end)
+toggle("Main","10:Tube ESP","Capsule ESP",false,function(v) mapToggle("Tube",v) end)
+toggle("Main","10:Door ESP","Door ESP",false,function(v) mapToggle("Door",v) end)
+toggle("Main","6:Getup Timer","Getup Timer",false,setGetup)
+for _,role in ipairs({"Survivor","Beast"}) do
+    configColor(role,"18:",role.." Fill","V3"..role.."Fill")
+    configAlpha(role,"18:",role.." Fill Transparency","V3"..role.."FillTransparency")
+    configColor(role,"18:",role.." Outline","V3"..role.."Outline")
+    configAlpha(role,"18:",role.." Outline Transparency","V3"..role.."OutlineTransparency")
+end
+configColor("PC","11:","PC Outline","PCOutline","PC")
+configAlpha("PC","11:","PC Outline Transparency","PCOutlineTransparency","PC")
+toggle("PC","11:PC Custom Fill","PC Custom Fill",false,function(v) ESPConfig.PCCustomFill=v; dirtyMap("PC") end)
+configColor("PC","11:","PC Fill","PCFill","PC")
+configAlpha("PC","11:","PC Fill Transparency","PCFillTransparency","PC")
+configColor("Capsule","11:","Capsule Fill","TubeFill","Tube")
+configAlpha("Capsule","11:","Capsule Fill Transparency","TubeFillTransparency","Tube")
+configColor("Capsule","11:","Capsule Outline","TubeOutline","Tube")
+configAlpha("Capsule","11:","Capsule Outline Transparency","TubeOutlineTransparency","Tube")
+configColor("Door","11:","Door Fill","DoorFill","Door")
+configAlpha("Door","11:","Door Fill Transparency","DoorFillTransparency","Door")
+configColor("Door","11:","Door Outline","DoorOutline","Door")
+configAlpha("Door","11:","Door Outline Transparency","DoorOutlineTransparency","Door")
+configColor("Door","11:","Open Door Fill","DoorOpenFill","Door")
+configColor("Door","11:","Open Door Outline","DoorOpenOutline","Door")
+for _,entry in ipairs({{"Getup Above Text Size","AboveSize"},{"Getup Screen Text Size","ScreenSize"}}) do
+    local title,field=entry[1],entry[2]
+    slider("Getup","9:"..title,title,ProgressStyle.getup[field],8,40,1,function(v) ProgressStyle.getup[field]=v end)
+end
+for _,entry in ipairs({{"Getup Above Normal Color","AboveNormal"},{"Getup Above Hit Color","AboveHit"},{"Getup Screen Normal Color","ScreenNormal"},{"Getup Screen Hit Color","ScreenHit"}}) do
+    local title,field=entry[1],entry[2]
+    color("Getup","9:"..title,title,ProgressStyle.getup[field],function(v) ProgressStyle.getup[field]=v end)
+end
+toggle("Getup options","9:Smooth Getup Timer","Smooth Getup Timer",true,function(v) TimerSettings.SmoothGetup=v; GetupTimerSettings.SmoothMode=v end)
+slider("Getup options","9:Getup Hit Window","Getup Hit Window",0.30,0.05,2,0.01,function(v) GetupTimerSettings.WhenToHit=v end)
+slider("Getup options","9:Getup Update Rate (ms)","Update Rate (ms)",10,10,200,1,function(v) TimerSettings.UpdateRate=v/1000; GetupTimerSettings.UpdateRate=v/1000 end)
+
+local function finite(v) return type(v)=="number" and v==v and math.abs(v)<math.huge end
+local function validateValue(d,v,encoded)
+    if d.kind=="toggle" then if type(v)=="boolean" then return v end
+    elseif d.kind=="slider" then if finite(v) and v>=d.min and v<=d.max then return v end
+    elseif d.kind=="color" then
+        if not encoded and typeof(v)=="Color3" then return v end
+        if encoded and type(v)=="table" and #v==3 then
+            for k,n in pairs(v) do
+                if (k~=1 and k~=2 and k~=3) or not finite(n) or n<0 or n>255 or n%1~=0 then return nil end
+            end
+            if finite(v[1]) and finite(v[2]) and finite(v[3]) then return Color3.fromRGB(v[1],v[2],v[3]) end
+        end
+    end
+    return nil
+end
+local function flagFor(d) return "WessPC_"..d.key:gsub("[^%w]","_") end
+local function readMember(o,k)
+    if o==nil then return nil end
+    local ok,v=pcall(function() return o[k] end)
+    if ok then return v end
+end
+local function applyControl(d,v)
+    -- Common Informant-family control methods: check at runtime, never assume the setter exists.
+    local flag=flagFor(d)
+    local candidates={}
+    local function add(o) if o~=nil then candidates[#candidates+1]=o end end
+    add(controls[d.key])
+    for _,key in ipairs({"options","Options","controls","Controls"}) do add(readMember(readMember(library,key),flag)) end
+    local methods=d.kind=="toggle" and {"SetState","SetValue","Set"} or d.kind=="color" and {"SetColor","SetValue","Set"} or {"SetValue","Set"}
+    for _,o in ipairs(candidates) do
+        for _,name in ipairs(methods) do
+            local f=readMember(o,name)
+            if type(f)=="function" then
+                local ok,result=pcall(f,o,v)
+                if ok and result~=false then return true end
+            end
+        end
+    end
+    return false
+end
+local function change(d,v)
+    if building or syncing or closed then return end
+    local value=validateValue(d,v,false)
+    if value==nil then return end
+    values[d.key]=value; d.apply(value); flushMap()
+end
+local function applyValues(nextValues,resetMissing)
+    local unsynced=0
+    syncing=true
+    -- Styles first, then toggles, to avoid constructing visuals twice.
+    for _,isToggle in ipairs({false,true}) do
+        for key,d in pairs(definitions) do
+            if (d.kind=="toggle")==isToggle then
+                local v=nextValues[key]
+                if v==nil and resetMissing then v=d.default end
+                if v~=nil and values[key]~=v then
+                    values[key]=v; d.apply(v)
+                    if not applyControl(d,v) then unsynced=unsynced+1 end
+                end
+            end
+        end
+    end
+    syncing=false; flushMap()
+    if unsynced>0 then notify("Estado aplicado; "..unsynced.." controles sem setter confirmado na biblioteca.") end
+end
+local function resetGroup(group)
+    local nextValues={}
+    for _,d in ipairs(groups[group]) do nextValues[d.key]=d.default end
+    applyValues(nextValues,false)
+end
+
+-- Profile storage, independent of the original hub. Same portable Wess V3 format.
+local FOLDER="WessHubPC"
+local CONFIGS=FOLDER.."/Configs"
+local EXPORTS=FOLDER.."/Exports"
+local function safeName(name)
+    return tostring(name or ""):gsub("[^%w%-%_ ]",""):gsub("%s+","_"):sub(1,32)
+end
+local function ensureFolders()
+    if type(makefolder)~="function" then return false end
+    for _,path in ipairs({FOLDER,CONFIGS,EXPORTS}) do
+        local ok=pcall(function() if type(isfolder)~="function" or not isfolder(path) then makefolder(path) end end)
+        if not ok and type(isfolder)=="function" and not isfolder(path) then return false end
+    end
+    return true
+end
+local function pathFor(name) return CONFIGS.."/"..safeName(name)..".json" end
+local function exists(path)
+    if type(isfile)=="function" then local ok,v=pcall(isfile,path); return ok and v==true end
+    if type(readfile)=="function" then return pcall(readfile,path) end
+    return false
+end
+local function snapshot()
+    local out={format="WessHub.Profile",signature="WESSH_PROFILE_V3",version=3,ui={}}
+    for k,v in pairs(values) do
+        if typeof(v)=="Color3" then out.ui[k]={math.floor(v.R*255+0.5),math.floor(v.G*255+0.5),math.floor(v.B*255+0.5)} else out.ui[k]=v end
+    end
+    return HttpService:JSONEncode(out)
+end
+local function parseProfile(raw,allowFull)
+    if type(raw)~="string" or #raw==0 or #raw>65536 then return nil,"JSON invalido ou maior que 64 KB." end
+    local depth,quoted,escaped=0,false,false
+    for i=1,#raw do
+        local ch=raw:sub(i,i)
+        if quoted then
+            if escaped then escaped=false elseif ch=="\\" then escaped=true elseif ch=='"' then quoted=false end
+        elseif ch=='"' then quoted=true
+        elseif ch=="{" or ch=="[" then depth=depth+1; if depth>6 then return nil,"JSON muito profundo." end
+        elseif ch=="}" or ch=="]" then depth=depth-1; if depth<0 then return nil,"JSON invalido." end end
+    end
+    if quoted or depth~=0 then return nil,"JSON invalido." end
+    local ok,doc=pcall(function() return HttpService:JSONDecode(raw) end)
+    if not ok or type(doc)~="table" or doc.format~="WessHub.Profile" or doc.signature~="WESSH_PROFILE_V3" or doc.version~=3 or type(doc.ui)~="table" then return nil,"Formato Wess V3 invalido." end
+    for k in pairs(doc) do if k~="format" and k~="signature" and k~="version" and k~="ui" then return nil,"Campo externo nao permitido." end end
+    local clean,ignored={},0
+    for k,v in pairs(doc.ui) do
+        local d=definitions[k]
+        if d then
+            local val=validateValue(d,v,true)
+            if val==nil then return nil,"Configuracao invalida: "..tostring(k):sub(1,80) end
+            clean[k]=val
+        elseif allowFull then ignored=ignored+1 else return nil,"Campo desconhecido: "..tostring(k):sub(1,80) end
+    end
+    if next(clean)==nil then return nil,"Nenhuma configuracao compativel." end
+    return clean,ignored
+end
+local function write(path,raw)
+    if type(writefile)~="function" or not ensureFolders() then return false end
+    return pcall(writefile,path,raw)
+end
+local function listProfiles()
+    if not ensureFolders() or type(listfiles)~="function" then return {} end
+    local ok,files=pcall(listfiles,CONFIGS); local names={}
+    if ok and type(files)=="table" then
+        for _,file in ipairs(files) do
+            local n=tostring(file):match("([^/\\]+)%.json$")
+            if n and safeName(n)==n then names[#names+1]=n end
+        end
+    end
+    table.sort(names); return names
+end
+local profileName,selectedProfile,importText="","",""
+local profileList
+local function refreshList()
+    local names=listProfiles()
+    if #names==0 then names={"(empty)"} end
+    local candidates={}
+    if profileList then candidates[#candidates+1]=profileList end
+    for _,k in ipairs({"options","Options","controls","Controls"}) do
+        local o=readMember(readMember(library,k),"WessPC_ProfileList")
+        if o then candidates[#candidates+1]=o end
+    end
+    for _,o in ipairs(candidates) do
+        for _,m in ipairs({"SetValues","Refresh","SetOptions","UpdateValues"}) do
+            local fn=readMember(o,m)
+            if type(fn)=="function" then local ok,v=pcall(fn,o,names); if ok and v~=false then return end end
+        end
+    end
+    -- The textbox is the fallback when the library cannot refresh a dropdown.
+end
+local function chooseName() return safeName(selectedProfile~="" and selectedProfile or profileName) end
+local function saveProfile(overwrite)
+    local name=overwrite and chooseName() or safeName(profileName)
+    if name=="" then notify("Digite o nome do perfil."); return end
+    local path=pathFor(name)
+    if not overwrite and exists(path) then notify("Perfil existe. Use Overwrite."); return end
+    if overwrite and not exists(path) then notify("Perfil nao encontrado."); return end
+    if write(path,snapshot()) then selectedProfile=name; refreshList(); notify("Perfil salvo: "..name) else notify("Falha ao gravar perfil.") end
+end
+local function loadProfile()
+    local name=chooseName()
+    if name=="" or type(readfile)~="function" then notify("Selecione ou digite um perfil."); return end
+    local ok,raw=pcall(readfile,pathFor(name))
+    if not ok then notify("Perfil nao encontrado: "..name); return end
+    local data,why=parseProfile(raw,false)
+    if not data then notify(why); return end
+    applyValues(data,true); notify("Perfil carregado: "..name)
+end
+local function deleteProfile()
+    local name=chooseName()
+    if name=="" or type(delfile)~="function" then notify("Selecione um perfil; exclusao requer delfile."); return end
+    if not exists(pathFor(name)) then notify("Perfil nao encontrado."); return end
+    if pcall(delfile,pathFor(name)) then selectedProfile=""; refreshList(); notify("Perfil excluido.") else notify("Falha ao excluir.") end
+end
+local function exportProfile()
+    local name=safeName(profileName); if name=="" then name=chooseName() end
+    if name=="" then name="WessHubPC" end
+    local raw=snapshot()
+    local saved=write(EXPORTS.."/"..name..".json",raw)
+    local copyFn=type(setclipboard)=="function" and setclipboard or type(toclipboard)=="function" and toclipboard
+    local copied=false
+    if type(copyFn)=="function" then local ok,r=pcall(copyFn,raw); copied=ok and r~=false end
+    notify((saved and "JSON exportado" or "Arquivo nao gravado")..(copied and " | Copiado ao clipboard." or " | Clipboard indisponivel."))
+end
+local function importProfile()
+    local name=safeName(profileName)
+    if name=="" then notify("Digite um nome novo para importar."); return end
+    if exists(pathFor(name)) then notify("Nome ja utilizado."); return end
+    local raw=importText
+    if raw=="" and type(getclipboard)=="function" then local ok,v=pcall(getclipboard); if ok then raw=v end end
+    local data,why=parseProfile(raw,true)
+    if not data then notify(why); return end
+    -- Re-encode ONLY whitelisted data; no source code, remotes or executable imports.
+    local doc={format="WessHub.Profile",signature="WESSH_PROFILE_V3",version=3,ui={}}
+    for k,v in pairs(data) do
+        if typeof(v)=="Color3" then doc.ui[k]={math.floor(v.R*255+0.5),math.floor(v.G*255+0.5),math.floor(v.B*255+0.5)} else doc.ui[k]=v end
+    end
+    if write(pathFor(name),HttpService:JSONEncode(doc)) then
+        selectedProfile=name; refreshList(); notify("Importado. Use Load para aplicar."..(why>0 and " Opcoes de outros modulos ignoradas." or ""))
+    else notify("Falha ao gravar importacao.") end
+end
+
+-- Informant layout follows only the public API provided in the request.
+local visual=Window:AddTab("ESP")
+local timers=Window:AddTab("Getup")
+local profiles=Window:AddTab("Profiles")
+local function addButton(section,text,callback,confirm)
+    return section:AddButton({enabled=true,text=text,flag="WessPC_Button_"..text:gsub("[^%w]","_"),risky=false,confirm=confirm==true,callback=function() if not closed then callback() end end})
+end
+local function attachGroup(section,group)
+    for _,d in ipairs(groups[group]) do
+        local flag=flagFor(d)
+        local cfg={enabled=true,text=d.title,flag=flag,risky=false,tooltip=d.title,callback=function(v)
+            if d.kind=="color" and typeof(v)~="Color3" then
+                local flags=readMember(library,"flags") or readMember(library,"Flags")
+                v=readMember(flags,flag)
+                if type(v)=="table" then v=v.Color or v.color end
+            end
+            change(d,v)
+        end}
+        if d.kind=="toggle" then
+            cfg.enabled=d.default; cfg.state=d.default; cfg.value=d.default
+            controls[d.key]=section:AddToggle(cfg)
+        elseif d.kind=="slider" then
+            cfg.value=d.default; cfg.min=d.min; cfg.max=d.max; cfg.increment=d.step; cfg.suffix=d.title:find("Transparency",1,true) and "%" or ""
+            controls[d.key]=section:AddSlider(cfg)
+        else
+            cfg.color=d.default; cfg.trans=0; cfg.open=false
+            controls[d.key]=section:AddColor(cfg)
+        end
+    end
+    if group~="Main" then addButton(section,"Reset "..group,function() resetGroup(group) end,false) end
+end
+local main=visual:AddSection("Features",1)
+attachGroup(main,"Main")
+addButton(main,"Refresh Map ESP",function()
+    local r=State.ObjectRound; r.Revision=r.Revision+1; r.DoorObjects=nil; r.NativeObjects={}
+    for _,kind in ipairs({"PC","Tube","Door"}) do dirtyMap(kind) end; flushMap()
+end,false)
+attachGroup(visual:AddSection("Survivor V3",1),"Survivor")
+attachGroup(visual:AddSection("Beast V3",1),"Beast")
+attachGroup(visual:AddSection("PC Customization",2),"PC")
+attachGroup(visual:AddSection("Capsule Customization",2),"Capsule")
+attachGroup(visual:AddSection("Door Customization",2),"Door")
+attachGroup(timers:AddSection("Getup Customization",1),"Getup")
+attachGroup(timers:AddSection("Timing",2),"Getup options")
+local p=profiles:AddSection("Profiles",1)
+p:AddBox({enabled=true,focused=false,text="Profile name",input="Enter profile name",flag="WessPC_ProfileName",risky=false,callback=function(v) if type(v)=="string" then profileName=v; selectedProfile="" end end})
+local names=listProfiles(); if #names==0 then names={"(empty)"} end
+profileList=p:AddList({enabled=true,text="Saved profiles",flag="WessPC_ProfileList",multi=false,dragging=false,focused=false,value=names[1],values=names,callback=function(v) if not building and type(v)=="string" and v~="(empty)" then selectedProfile=v end end})
+addButton(p,"Save",function() saveProfile(false) end,false)
+addButton(p,"Load",loadProfile,false)
+addButton(p,"Overwrite",function() saveProfile(true) end,true)
+addButton(p,"Delete",deleteProfile,true)
+addButton(p,"Refresh Profiles",function() refreshList(); local found=listProfiles(); notify(#found>0 and table.concat(found,", "):sub(1,160) or "Nenhum perfil salvo.") end,false)
+addButton(p,"Unload / Reset All",function() applyValues({},true) end,true)
+local transfer=profiles:AddSection("JSON Transfer",2)
+transfer:AddBox({enabled=true,focused=false,text="Import JSON",input="Paste JSON or use clipboard",flag="WessPC_ImportJSON",risky=false,callback=function(v) if type(v)=="string" then importText=v end end})
+addButton(transfer,"Export JSON + Clipboard",exportProfile,false)
+addButton(transfer,"Import JSON",importProfile,false)
+local settingsOk,settingsErr=pcall(function() library:CreateSettingsTab(Window) end)
+if not settingsOk then warn("[WessHub PC] Settings tab: "..tostring(settingsErr)) end
+building=false
+-- Unload the visual modules even if this executor cannot destroy the external window.
+local function shutdown()
+    if closed then return end
+    closed=true
+    State.SetV3(false); State.SetDoorRenderer(false); setGetup(false); clearMapHighlights()
+    if screenGui.Parent then screenGui:Destroy() end
+    pcall(function() Window:SetOpen(false) end)
+    local unload=readMember(library,"Unload") or readMember(Window,"Destroy")
+    if type(unload)=="function" then pcall(unload,readMember(library,"Unload") and library or Window) end
+end
+env.WessHubPCStop=shutdown
+addButton(transfer,"Unload Script",shutdown,true)
+pcall(function() Window:SetOpen(true) end)
+notify("WessHub PC loaded")
